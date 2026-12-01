@@ -33,9 +33,12 @@ fn words(s: &str) -> BTreeSet<String> {
         .filter(|w| w.len() > 3).map(|w| w.to_string()).collect()
 }
 fn numbers(s: &str) -> Vec<String> {
-    s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '%'))
+    // ',' stays inside a token so a grouped figure like 9,999 reads as
+    // one figure; commas are stripped so 9,999 and 9999 compare equal.
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '%' || c == ','))
+        .map(|t| t.replace(',', ""))
         .filter(|t| t.chars().any(|c| c.is_ascii_digit()) && t.len() > 1)
-        .map(|t| t.to_string()).collect()
+        .collect()
 }
 fn sentences(s: &str) -> Vec<String> {
     s.split(|c| c == '.' || c == '!' || c == '?')
@@ -106,10 +109,14 @@ fn check(p: &Packet, led: &mut Ledger) -> Vec<Checked> {
 // ---------- Agent 3: Challenge ----------
 fn challenge(p: &Packet, checked: &mut Vec<Checked>, led: &mut Ledger) {
     let all_source_text: String = p.sources.iter().map(|s| s.text.clone()).collect::<Vec<_>>().join(" ");
+    // Source figures go through the same numbers() normalisation as claim
+    // figures, so a grouped figure (1,240) matches its ungrouped twin on
+    // both sides of the comparison.
+    let source_numbers: std::collections::BTreeSet<String> = numbers(&all_source_text).into_iter().collect();
     for c in checked.iter_mut() {
         // Attack 1: any figure in the statement that appears in no source.
         let stray: Vec<String> = numbers(&c.statement).into_iter()
-            .filter(|n| !all_source_text.contains(n.as_str())).collect();
+            .filter(|n| !source_numbers.contains(n)).collect();
         if !stray.is_empty() && c.verdict == Verdict::Supported {
             led.log("Challenge", format!("figure(s) {:?} appear in no source; sending back to Check once", stray));
             // one bounded re-check, per spec
@@ -283,6 +290,21 @@ mod tests {
         let (_, checked, _, _) = run_line("The reservoir holds 90 litres.",
             vec![src("manual", "The reservoir holds 40 litres when full. The reservoir holds steady pressure.")]);
         assert_eq!(checked[0].verdict, Verdict::Challenged);
+    }
+    #[test]
+    fn grouped_figure_matches_on_both_sides() {
+        // Claim grouped, source ungrouped — and the reverse — both Supported.
+        let (_, checked, _, _) = run_line("The bridge carried 1,240 cars in March.",
+            vec![src("toll log", "The bridge carried 1240 cars in March by the toll count.")]);
+        assert_eq!(checked[0].verdict, Verdict::Supported);
+        let (_, checked, _, _) = run_line("The bridge carried 1240 cars in March.",
+            vec![src("toll log", "The bridge carried 1,240 cars in March by the toll count.")]);
+        assert_eq!(checked[0].verdict, Verdict::Supported);
+        // A grouped figure no source carries is still Challenged, whole.
+        let (_, checked, _, _) = run_line("The bridge carried 9,999 cars in March.",
+            vec![src("toll log", "The bridge carried 1,240 cars in March by the toll count.")]);
+        assert_eq!(checked[0].verdict, Verdict::Challenged);
+        assert!(checked[0].note.contains("9999"));
     }
     #[test]
     fn dead_source_marks_unverified_never_guessed() {
